@@ -1,0 +1,1 @@
+module.exports = { preset: "ts-jest", testEnvironment: "node", testMatch: ["<rootDir>/test/**/*.test.ts"], testTimeout: 30000, transform: { "^.+\\.ts$": ["ts-jest", { diagnostics: false, tsconfig: { module: "commonjs", target: "ES2022", esModuleInterop: true, allowJs: true, skipLibCheck: true, strict: false } }] } };
