@@ -2,7 +2,7 @@ import { acceptDone, budgetStop, clampBudget, parseDecision, observe, imagesIn, 
 
 // Pure decision logic for adaptive execution: no network, no clock, no Core.
 const write = (over: Partial<Entry> = {}): Entry => ({ n: 1, id: "w", use: "apps.call_tool", args: { file: "logo.png" }, write: true, status: "succeeded", target: "app", ...over });
-const read = (over: Partial<Entry> = {}): Entry => ({ n: 2, id: "r", use: "apps.read_tool", args: {}, write: false, status: "succeeded", target: "app", observation: '{"files":["logo.png"]}', ...over });
+const read = (over: Partial<Entry> = {}): Entry => ({ n: 2, id: "r", use: "apps.read_tool", args: {}, write: false, status: "succeeded", target: "app", facts: ["logo.png"], ...over });
 
 describe("budgets", () => {
   test("a request above the ceiling is lowered, and bad values fall back to the default", () => {
@@ -42,9 +42,11 @@ describe("repeating and finishing", () => {
     expect(acceptDone([write({ verified: true })], ["w"], "logo.png").ok).toBe(true);                                   // the engine verified the last change
     expect(acceptDone([write({ verified: true }), write({ n: 2, id: "w2" })], ["w"], "x").ok).toBe(false);              // verified, then changed again
     expect(acceptDone([write(), read({ target: "other" })], ["r"], "logo.png").ok).toBe(false);                          // another application
-    expect(acceptDone([write(), read({ observation: '{"tools":["export_png"]}' })], ["r"], "logo.png").ok).toBe(false); // a tool list
+    expect(acceptDone([write(), read({ facts: ["export_png"] })], ["r"], "logo.png").ok).toBe(false); // a tool list
+    expect(acceptDone([write(), read({ facts: ["export_png"] })], ["r"], "png").ok).toBe(false);                         // png vs export_png
+    expect(acceptDone([write(), read()], ["r"], "png").ok).toBe(false);                                                  // a fragment of the value
     expect(acceptDone([read({ n: 0, id: "r0" }), write({ n: 1 })], ["r0"], "logo.png").ok).toBe(false);                 // observed before the change
-    expect(acceptDone([write(), read({ observation: "{}" })], ["r"], "logo.png").ok).toBe(false);                        // nothing returned
+    expect(acceptDone([write(), read({ facts: [] })], ["r"], "logo.png").ok).toBe(false);                        // nothing returned
     expect(acceptDone([write(), read()], ["r"], "other.png").ok).toBe(false);                                           // proof not in the read
     expect(acceptDone([write(), read({ status: "failed" })], ["r"], "logo.png").ok).toBe(false);
   });

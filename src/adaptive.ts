@@ -1,6 +1,7 @@
 // Adaptive execution: the reusable decision logic for "observe, decide, execute, verify and adapt" toward one objective.
 // This file is pure on purpose: it imports nothing from Core and takes every fact (budgets, history, step results) as an argument and returns a decision.
-// Core (adaptiveTask.ts in new-market) owns permissions, approvals, spending, the workflow engine and storage, and acts on these decisions.
+// Core (agent.ts) owns permissions, approvals, spending, the workflow engine and storage, and acts on these decisions. It is shaped to move to
+// Jarvoss-OS/intelligence unchanged (AGENTS.md: reusable AI execution logic lives there); until that repository accepts it, this is its only copy.
 
 export type Budget = { maxSteps: number; maxMillis: number; maxModelCalls: number; maxTokens: number };
 export const DEFAULT_BUDGET: Budget = { maxSteps: 12, maxMillis: 10 * 60_000, maxModelCalls: 16, maxTokens: 60_000 };
@@ -58,7 +59,7 @@ export function parseDecision(raw: any): Decision {
 export type Entry = {
   n: number; id: string; use: string; args: unknown; target?: string; reason?: string; write: boolean;
   status: "dispatched" | "succeeded" | "failed" | "awaiting" | "declined" | "uncertain";
-  verified?: boolean; run_id?: string; observation?: string; images?: number; image_sha256?: string[]; evidence?: string; error?: string;
+  verified?: boolean; run_id?: string; observation?: string; images?: number; image_sha256?: string[]; evidence?: string; facts?: string[]; error?: string;
 };
 
 /** An operation that changes something outside Jarvoss must never run twice with the same arguments, whatever the model asks, unless the first attempt failed with nothing changed.
@@ -67,24 +68,45 @@ export function repeatsWrite(history: Entry[], step: Step, stable: (v: unknown) 
   return history.some((e) => e.write && e.use === step.use && stable(e.args ?? {}) === stable(step.with ?? {}) && e.status !== "failed");
 }
 
-/** The model may call the objective done only when a read, made after the LAST change and on the same application, returned the deliverable itself:
- *  `proof` is a literal piece of that read's result (for example the exported file name) and must also come from what the last change was asked to do or returned.
- *  So a tool list, an unrelated or empty result, an earlier observation or a verified write that was later followed by another change does not qualify.
- *  With no change at all (a pure lookup) a non-empty read containing the proof is enough. An engine-verified write counts only if it is the last change. */
+/** The values (never the field names) a result or a set of arguments contains: every string and number, plus the words and file-like tokens inside longer strings, and anything inside a string that is itself JSON.
+ *  Lower case, bounded. A proof has to be one of these, whole. */
+export function factsOf(data: unknown, max = 120): string[] {
+  const out = new Set<string>();
+  const add = (v: string) => { const t = v.trim().toLowerCase(); if (t.length >= 3 && t.length <= 80 && out.size < max) out.add(t); };
+  const walk = (v: any, depth: number) => {
+    if (out.size >= max || depth > 6 || v == null) return;
+    if (typeof v === "number" || typeof v === "boolean") return add(String(v));
+    if (typeof v === "string") {
+      add(v); v.split(/[\s"'{}\[\],:;()<>\\]+/).forEach(add);
+      if (/^\s*[{[]/.test(v)) { try { walk(JSON.parse(v), depth + 1); } catch { /* plain text */ } }
+      return;
+    }
+    if (Array.isArray(v)) return v.slice(0, 60).forEach((x) => walk(x, depth + 1));
+    if (typeof v === "object") Object.values(v).slice(0, 60).forEach((x) => walk(x, depth + 1));
+  };
+  walk(data, 0);
+  return [...out];
+}
+
+/** The model may call the objective done only when a read, made after the LAST change and on the same application, returned the deliverable itself.
+ *  `proof` must be one whole value (for example the exported file name "logo.png") that the read returned AND that the last change was given or returned, so a substring such as "png",
+ *  a tool list, an unrelated or empty result, an observation made before the change, or a verified write that was followed by another change does not qualify.
+ *  The names of tools and applications never count as proof. With no change at all (a pure lookup) one whole value from a non-empty read is enough.
+ *  An engine-verified write counts only if it is the last change. */
 export function acceptDone(history: Entry[], verifiedBy: string[], proof = ""): { ok: true } | { ok: false; why: string } {
   const named = verifiedBy.map((id) => history.find((e) => e.id === id)).filter(Boolean) as Entry[];
   if (!named.length) return { ok: false, why: "done was not accepted: name in verified_by the id of an operation whose real result shows the deliverable, or inspect the deliverable first" };
   const lastWrite = history.filter((e) => e.write && e.status === "succeeded").reduce<Entry | null>((a, e) => (!a || e.n > a.n ? e : a), null);
   const needle = proof.trim().toLowerCase();
-  const fromChange = (w: Entry) => `${JSON.stringify(w.args ?? {})} ${w.evidence ?? w.observation ?? ""}`.toLowerCase();
+  const names = (e: Entry) => [e.use, e.target, ...["tool", "app", "name_of_tool"].map((k) => (e.args as any)?.[k])].filter((x) => typeof x === "string").map((x: string) => x.toLowerCase());
+  const changeFacts = (w: Entry) => new Set([...factsOf(w.args), ...(w.facts ?? [])]);
   const proven = named.some((e) => {
     if (e.status !== "succeeded") return false;
     if (e.write) return e === lastWrite && e.verified === true;
-    const seen = (e.evidence ?? e.observation ?? "").toLowerCase();
-    if (needle.length < 3 || !seen.includes(needle)) return false;
-    return !lastWrite || (e.n > lastWrite.n && (e.target ?? "") === (lastWrite.target ?? "") && fromChange(lastWrite).includes(needle));
+    if (needle.length < 3 || !(e.facts ?? []).includes(needle) || names(e).includes(needle)) return false;
+    return !lastWrite || (e.n > lastWrite.n && (e.target ?? "") === (lastWrite.target ?? "") && !names(lastWrite).includes(needle) && changeFacts(lastWrite).has(needle));
   });
-  return proven ? { ok: true } : { ok: false, why: "done was not accepted. Read back what you changed (same application, after your last change) and give in proof an exact piece of that result that shows the deliverable (for example the exported file name or the layer you added). A tool list, an unrelated or empty result, or an earlier observation does not count" };
+  return proven ? { ok: true } : { ok: false, why: "done was not accepted. Read back what you changed (same application, after your last change) and give in proof one exact whole value from that result that shows the deliverable, such as the exported file name. A part of a word, a tool list, an unrelated or empty result, or an earlier observation does not count" };
 }
 
 /** A compact, bounded view of a step result for the model. Images and long fields are summarised; the real values stay in the run's own record. */
