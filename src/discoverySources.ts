@@ -93,11 +93,19 @@ export type GithubKind = (typeof GITHUB_KINDS)[number];
 const ghDay = (d: Date) => d.toISOString().slice(0, 10);
 
 /** The search address for one kind. Issues and pull requests share an endpoint and differ by `is:`. Discussions are only searchable through GraphQL, so they get a request body instead. */
+/** GitHub search needs EVERY word to match, so request wording ("where", "can", "open") and a long objective both return nothing. */
+const GITHUB_FILLER = new Set(["where", "when", "how", "what", "why", "can", "could", "would", "should", "will", "do", "does", "be", "been", "am", "not", "but", "so", "as", "at", "by", "if", "into", "that's", "i'm", "someone", "anyone", "developer", "developers", "open", "helpful", "helpfully", "help", "comment", "reply", "respond", "github"]);
+/** The searches to try for issues and pull requests, narrowest first: the leading four distinctive words, then three. */
+export function githubTermLadder(terms: string): string[] {
+  const words = terms.split(/\s+/).filter(Boolean), kept = words.filter((w) => !GITHUB_FILLER.has(w.toLowerCase()));
+  const use = kept.length ? kept : words;
+  return [...new Set([use.slice(0, 4).join(" "), use.slice(0, 3).join(" ")])];
+}
 export function githubRequest(kind: GithubKind, terms: string, now: Date, sinceDays: number, max: number): { url: string; method: "GET" | "POST"; body?: string } {
   const per = Math.min(Math.max(max, 1), 50), from = ghDay(new Date(now.getTime() - sinceDays * 86400000));
   const q = (s: string) => encodeURIComponent(s);
-  if (kind === "issues") return { url: `https://api.github.com/search/issues?q=${q(`${terms} is:issue is:public created:>=${from} in:title,body`)}&sort=updated&order=desc&per_page=${per}`, method: "GET" };
-  if (kind === "pull_requests") return { url: `https://api.github.com/search/issues?q=${q(`${terms} is:pr is:public created:>=${from} in:title,body`)}&sort=updated&order=desc&per_page=${per}`, method: "GET" };
+  if (kind === "issues") return { url: `https://api.github.com/search/issues?q=${q(`${terms} is:issue is:open is:public -author:app/github-actions created:>=${from} in:title,body`)}&per_page=${per}`, method: "GET" };
+  if (kind === "pull_requests") return { url: `https://api.github.com/search/issues?q=${q(`${terms} is:pr is:open is:public -author:app/github-actions created:>=${from} in:title,body`)}&per_page=${per}`, method: "GET" };
   if (kind === "repositories") return { url: `https://api.github.com/search/repositories?q=${q(`${terms} pushed:>=${from} in:name,description,readme`)}&sort=stars&order=desc&per_page=${per}`, method: "GET" };
   const query = `query($q:String!,$n:Int!){search(query:$q,type:DISCUSSION,first:$n){nodes{... on Discussion{title url bodyText createdAt upvoteCount author{login} repository{nameWithOwner}}}}}`;
   return { url: "https://api.github.com/graphql", method: "POST", body: JSON.stringify({ query, variables: { q: `${terms} created:>=${from}`, n: per } }) };

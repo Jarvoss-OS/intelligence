@@ -192,7 +192,7 @@ describe("migrated parsers", () => {
   });
   test("GitHub requests search all public repositories in the window; discussions go through GraphQL", () => {
     const issues = S.githubRequest("issues", "cuda oom", NOW, 30, 20), d = S.githubRequest("discussions", "cuda oom", NOW, 30, 20);
-    expect(decodeURIComponent(issues.url)).toContain("cuda oom is:issue is:public created:>=2027-02-08");
+    expect(decodeURIComponent(issues.url)).toContain("cuda oom is:issue is:open is:public -author:app/github-actions created:>=2027-02-08");
     expect(issues.url).not.toMatch(/\/repos\//);
     expect(d).toMatchObject({ url: "https://api.github.com/graphql", method: "POST" }); expect(JSON.parse(d.body).variables.q).toContain("cuda oom");
   });
