@@ -6,7 +6,7 @@
 // documented, free interfaces are used. Nothing here writes anywhere or contacts anyone.
 import * as cheerio from "cheerio";
 import { queryStems, hostOf } from "./web";
-import { stripHtml, clip, iso, FORUMS, FEEDS, pickByTags, forumFromUrl, boardFromUrl, githubRequest, parseGithubIssues, parseGithubRepos, parseGithubDiscussions, hfUrl, parseHuggingFace, YC_DIRECTORY, parseYc, showHnUrl, parseShowHn,
+import { stripHtml, clip, iso, FORUMS, FEEDS, pickByTags, forumFromUrl, boardFromUrl, githubRequest, githubTermLadder, parseGithubIssues, parseGithubRepos, parseGithubDiscussions, hfUrl, parseHuggingFace, YC_DIRECTORY, parseYc, showHnUrl, parseShowHn,
   tenderFinderUrl, parseTenderFinder, QBUILD_LISTING, parseQBuild, QLD_PIPELINE_PACKAGE, ckanDatastoreResource, qldPipelineSearch, parseQldPipeline, GITHUB_KINDS, type GithubKind } from "./discoverySources";
 
 export type Kind = "discussion" | "job" | "project" | "article" | "company";
@@ -174,9 +174,20 @@ export const METHODS: Method[] = [
       return each(kinds.slice(0, 3), async (kindName) => {
         const kind = kindName as GithubKind;
         if (kind === "discussions" && !c.cfg.github?.token) throw Object.assign(new Error("GitHub discussions can only be searched with a token (JARVOSS_GITHUB_SEARCH_TOKEN)"), { kind: "auth" });
-        const r = githubRequest(kind, c.terms, c.now, days, c.max);
-        const body = asJson((await c.fetch(r.url, { robots: "api", method: r.method, ...(r.body ? { body: r.body } : {}), headers: { ...ghHeaders(c.cfg), ...(r.body ? { "content-type": "application/json" } : {}) } })).body);
-        return (kind === "repositories" ? parseGithubRepos(body) : kind === "discussions" ? parseGithubDiscussions(body) : parseGithubIssues(body)) as Hit[];
+        const ask = async (terms: string) => {
+          const r = githubRequest(kind, terms, c.now, days, c.max);
+          const body = asJson((await c.fetch(r.url, { robots: "api", method: r.method, ...(r.body ? { body: r.body } : {}), headers: { ...ghHeaders(c.cfg), ...(r.body ? { "content-type": "application/json" } : {}) } })).body);
+          return (kind === "repositories" ? parseGithubRepos(body) : kind === "discussions" ? parseGithubDiscussions(body) : parseGithubIssues(body)) as Hit[];
+        };
+        if (kind !== "issues" && kind !== "pull_requests") return ask(c.terms);
+        const [first, ...wider] = githubTermLadder(c.terms);
+        const found = await ask(first);
+        // Too little to choose from: search again with fewer words. A refused retry (rate limit) keeps what the first search found.
+        for (const terms of found.length < 5 ? wider : []) {
+          try { found.push(...(await ask(terms)).filter((h) => !found.some((f) => f.url === h.url))); }
+          catch (e) { if (!found.length) throw e; }
+        }
+        return found;
       });
     } },
   { id: "huggingface", label: "Hugging Face (models and Spaces)", intents: ["models", "code"], hosts: ["huggingface.co"], blocker: () => null,
