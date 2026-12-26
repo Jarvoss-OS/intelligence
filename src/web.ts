@@ -8,6 +8,9 @@ import net from "node:net";
 import os from "node:os";
 import fs from "node:fs";
 import * as cheerio from "cheerio";
+import { egressProxy } from "./egress";
+import { publicFetch } from "./publicFetch";
+import { extractContent, type Extracted } from "./extract";
 import robotsParser from "robots-parser";
 import { optionalRequire } from "./optional";
 
@@ -21,6 +24,8 @@ const CHALLENGE = /access denied|verify you are (?:a )?human|captcha|security ch
 
 export class WebError extends Error {
   kind: "invalid_url" | "blocked_host" | "robots" | "bot_wall" | "http" | "transient" | "too_large" | "unavailable";
+  /** The site said no (or slow down). No other method is tried against it. */
+  refused?: boolean;
   constructor(kind: WebError["kind"], message: string) { super(message); this.kind = kind; }
 }
 
@@ -74,13 +79,13 @@ export function extractSelected(html: string, selector: string, attribute?: stri
 
 /** Loopback, private, link-local and metadata addresses are never fetched (server-side request forgery guard). */
 export function isPrivateAddress(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split(".").map(Number);
-    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
-  }
-  const v = ip.toLowerCase();
-  return v === "::1" || v === "::" || v.startsWith("fc") || v.startsWith("fd") || v.startsWith("fe80") || v.startsWith("::ffff:") && isPrivateAddress(v.slice(7));
+  const family = net.isIP(ip);
+  // BlockList reads every spelling of an address, including IPv4 written inside IPv6 (::ffff:7f00:1).
+  return family ? PRIVATE.check(ip, family === 4 ? "ipv4" : "ipv6") : false;
 }
+const PRIVATE = new net.BlockList();
+for (const [address, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.168.0.0", 16], ["224.0.0.0", 3]] as const) PRIVATE.addSubnet(address, bits, "ipv4");
+for (const [address, bits] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8]] as const) PRIVATE.addSubnet(address, bits, "ipv6");
 export type Resolver = (host: string) => Promise<string[]>;
 const defaultResolver: Resolver = async (host) => (await dns.lookup(host, { all: true })).map((r) => r.address);
 
@@ -123,9 +128,9 @@ let searchBrowserTail: Promise<unknown> = Promise.resolve();
 /** Search browsers run strictly one after another, whatever the page-render concurrency is. */
 const oneSearchBrowserAtATime = <T,>(fn: () => Promise<T>): Promise<T> => { const run = searchBrowserTail.then(fn, fn); searchBrowserTail = run.catch(() => undefined); return run; };
 
-export type Renderer = { render(url: string, opts: { screenshot?: boolean; search?: boolean }): Promise<{ html: string; text: string; status: number; screenshot?: Buffer }> };
+export type Renderer = { render(url: string, opts: { screenshot?: boolean; search?: boolean; allow?: (url: string) => Promise<unknown> }): Promise<{ html: string; text: string; status: number; screenshot?: Buffer }> };
 /** Playwright renderer for the worker container. One polite page load; a challenge page is reported as a bot wall, never solved. No stealth flags. */
-export function playwrightRenderer({ env = process.env, blockPrivate = true }: { env?: any; blockPrivate?: boolean } = {}): Renderer {
+export function playwrightRenderer({ env = process.env, blockPrivate = true, resolve = defaultResolver, isBlocked = isPrivateAddress }: { env?: any; blockPrivate?: boolean; resolve?: Resolver; isBlocked?: (ip: string) => boolean } = {}): Renderer {
   const renderer: Renderer = {
     async render(url, opts = {}) {
       const { screenshot, search } = opts;
@@ -133,15 +138,20 @@ export function playwrightRenderer({ env = process.env, blockPrivate = true }: {
       return renderOnce(url, opts);
     },
   };
-  async function renderOnce(url: string, { screenshot, search }: { screenshot?: boolean; search?: boolean }) {
+  async function renderOnce(url: string, { screenshot, search, allow }: { screenshot?: boolean; search?: boolean; allow?: (url: string) => Promise<unknown> }) {
       const pw: any = optionalRequire("playwright");
       if (!pw) throw new WebError("unavailable", "JavaScript rendering is not available on this server (Playwright is not installed)");
       if (search) {
         const need = Number(env.JARVOSS_BROWSER_MIN_FREE_MB) || 500, free = availableMemoryMb();
         if (free < need) throw new WebError("unavailable", `Not enough free memory to start a search browser (${free} MB available, ${need} MB needed)`);
       }
+      // A rendered page runs script that can ask for any address, so all of its traffic goes through a proxy that checks where each name really resolves.
+      const egress = blockPrivate ? await egressProxy({ resolve, blocked: isBlocked }) : null;
       const browser = await pw.chromium.launch({ headless: true, ...(env.JARVOSS_CHROMIUM_PATH ? { executablePath: env.JARVOSS_CHROMIUM_PATH } : {}),
-        ...(search ? { args: ["--disable-dev-shm-usage", "--disable-gpu", "--js-flags=--max-old-space-size=256"] } : {}) });
+        ...(egress ? { proxy: { server: egress.url, bypass: "<-loopback>" } } : {}),
+        // One list: a second `args` key would silently replace the network restriction.
+        args: [...(egress ? ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] : []), ...(search ? ["--disable-dev-shm-usage", "--disable-gpu", "--js-flags=--max-old-space-size=256"] : [])] })
+        .catch(async (error: unknown) => { await egress?.close(); throw error; });
       const limit = search ? setTimeout(() => { browser.close().catch(() => undefined); }, Number(env.JARVOSS_BROWSER_SEARCH_TIMEOUT_MS) || 40000) : null;   // a browser that overruns is closed, never left running
       try {
         const page = await browser.newPage({ userAgent: USER_AGENT, locale: "en-AU", ...(search ? { javaScriptEnabled: false, serviceWorkers: "block" } : {}) });
@@ -158,17 +168,39 @@ export function playwrightRenderer({ env = process.env, blockPrivate = true }: {
             }
           });
         }
-        // A rendered page runs script that can ask the browser for any address, so internal targets are blocked for every sub-request and redirect.
-        if (blockPrivate && !search) await page.route("**/*", (route: any) => { try { const u = new URL(route.request().url()); const h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase(); return !/^https?:$/.test(u.protocol) || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".internal") || h.endsWith(".local") || isPrivateAddress(h) ? route.abort() : route.continue(); } catch { return route.abort(); } });
-        const resp = await page.goto(url, { timeout: 30000, waitUntil: "domcontentloaded" }).catch((error: unknown) => {
-          if (search) throw new WebError("transient", "Chromium could not load the public search provider");
-          throw error;
+        // Redirects of the page itself are not followed by the browser: each new address is checked (allow-list, robots.txt) before it is requested.
+        let redirect: string | null = null, redirectStatus = 0, refused: WebError | null = null, resp: any = null, target = url;
+        if (!search) await page.route("**/*", async (route: any) => {
+          try {
+            const request = route.request(), u = new URL(request.url()), h = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+            const literal = blockPrivate && isBlocked === isPrivateAddress && (h === "localhost" || /\.(localhost|internal|local)$/.test(h) || isPrivateAddress(h));
+            if (!/^https?:$/.test(u.protocol) || literal) return await route.abort();
+            if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return await route.continue();
+            if (allow) await allow(u.href);
+            const response = await route.fetch({ maxRedirects: 0, timeout: 15000 });
+            const location = response.headers()["location"];
+            if (response.status() >= 300 && response.status() < 400 && location) { redirect = new URL(location, u).href; redirectStatus = response.status(); return await route.abort("aborted"); }   // "aborted" leaves no error page to interrupt the next navigation
+            await route.fulfill({ response });
+          } catch (error) { if (error instanceof WebError) refused = error; await route.abort().catch(() => undefined); }
         });
+        for (let hop = 0; ; hop++) {
+          redirect = null;
+          resp = await page.goto(target, { timeout: 30000, waitUntil: "domcontentloaded" }).catch((error: unknown) => {
+            if (refused) throw refused;
+            if (redirect) return null;
+            if (search) throw new WebError("transient", "Chromium could not load the public search provider");
+            throw error;
+          });
+          if (!redirect) break;
+          if (hop >= 4) throw new WebError("http", "Too many redirects");
+          target = redirect;
+        }
         if (!search) await page.waitForTimeout(1500);
+        if (refused) throw refused;
         const html = (await page.content()).slice(0, MAX_BODY_BYTES), text = await page.innerText("body");
         if (!search && looksBlocked(text)) throw new WebError("bot_wall", "The site showed a verification page; Jarvoss does not bypass these");
-        return { html, text, status: resp?.status() ?? 0, ...(screenshot ? { screenshot: await page.screenshot({ type: "png", fullPage: false }) } : {}) };
-      } finally { if (limit) clearTimeout(limit); await browser.close().catch(() => undefined); }
+        return { html, text, status: resp?.status() ?? redirectStatus, ...(screenshot ? { screenshot: await page.screenshot({ type: "png", fullPage: false }) } : {}) };
+      } finally { if (limit) clearTimeout(limit); await browser.close().catch(() => undefined); await egress?.close(); }
   }
   return renderer;
 }
@@ -201,10 +233,54 @@ export function createFetchGate({ minIntervalMs = process.env.NODE_ENV === "test
 }
 const defaultGate = createFetchGate();
 
-export function webClient({ fetchImpl: baseFetch = fetch, signal, resolve = defaultResolver, renderer, searxngUrl, searxngPrivate = false, hosts, gate = defaultGate }: { fetchImpl?: any; resolve?: Resolver; renderer?: Renderer; searxngUrl?: string; searxngPrivate?: boolean; hosts?: string[]; gate?: ReturnType<typeof createFetchGate>; signal?: AbortSignal } = {}) {
+export type Method = "http" | "lightpanda" | "chromium";
+/** What one server process shares between all its clients: cached pages, reads in flight, which sites need a browser, and counts for each method.
+ *  Only public pages fetched without credentials are held. Everything is in memory and starts empty after a restart. */
+export function createScrapeState({ ttlMs = process.env.NODE_ENV === "test" ? 0 : 5 * 60000, maxEntries = 200, maxCachedChars = 30_000_000, now = () => Date.now() } = {}) {
+  const cache = new Map<string, { at: number; value: any; size: number }>(), sites = new Map<string, { shells: number; chromium: number; reads: number }>();
+  const methods: Record<string, { ok: number; failed: number; total_ms: number }> = {};
+  let hits = 0, held = 0;
+  const drop = (key: string) => { held -= cache.get(key)?.size ?? 0; cache.delete(key); };
+  const state = {
+    now, shared: 0, inflight: new Map<string, Promise<any>>(),
+    get(key: string) { const e = cache.get(key); if (!e || now() - e.at >= ttlMs) return null; hits++; return e.value; },
+    put(key: string, value: any) {
+      if (ttlMs <= 0) return;
+      const size = JSON.stringify(value).length;                          // pages can be megabytes each: the whole cache is bounded by size, not only by count
+      drop(key);
+      if (size > maxCachedChars) return;
+      cache.set(key, { at: now(), value, size }); held += size;
+      while (cache.size > maxEntries || held > maxCachedChars) drop(cache.keys().next().value!);
+    },
+    /** True once Chromium was what worked twice in a row for a site; every tenth time the cheaper browser is tried first again. */
+    prefersChromium(host: string) { const s = sites.get(host); return Boolean(s && s.chromium >= 2 && ++s.reads % 10 !== 0); },
+    learn(host: string, method: Method) {
+      const s = sites.get(host) ?? { shells: 0, chromium: 0, reads: 0 };
+      s.shells = method === "http" ? 0 : s.shells + 1;
+      s.chromium = method === "chromium" ? s.chromium + 1 : 0;
+      sites.delete(host); sites.set(host, s);
+      if (sites.size > 1000) sites.delete(sites.keys().next().value!);
+    },
+    async timed<T>(method: Method, fn: () => Promise<T>): Promise<T> {
+      const m = (methods[method] ??= { ok: 0, failed: 0, total_ms: 0 }), start = Date.now();
+      try { const out = await fn(); m.ok++; return out; } catch (e) { m.failed++; throw e; } finally { m.total_ms += Date.now() - start; }
+    },
+    stats: () => ({ methods: structuredClone(methods), cache_hits: hits, shared_reads: state.shared, cached_pages: cache.size, browser_sites: [...sites].filter(([, s]) => s.shells >= 2).map(([h]) => h) }),
+  };
+  return state;
+}
+export type ScrapeState = ReturnType<typeof createScrapeState>;
+const defaultState = createScrapeState();
+
+export function webClient({ fetchImpl: injected, signal, resolve = defaultResolver, renderer, lightRenderer, searxngUrl, searxngPrivate = false, hosts, gate = defaultGate, state = defaultState }: { lightRenderer?: Renderer; state?: ScrapeState; fetchImpl?: any; resolve?: Resolver; renderer?: Renderer; searxngUrl?: string; searxngPrivate?: boolean; hosts?: string[]; gate?: ReturnType<typeof createFetchGate>; signal?: AbortSignal } = {}) {
   // An outside signal (the hosted tool timeout) cancels every request this client makes; each request still has its own timeout.
+  // With the runtime's own fetch, the connection is pinned to an address that was checked. A test or a platform may supply its own transport instead.
+  const own = injected && injected !== fetch ? injected : null;
+  const baseFetch = own ?? publicFetch({ resolve, blocked: isPrivateAddress });
+  /** Only for the operator's own private search endpoint, which the guard would refuse. */
+  const operatorFetch = own ?? fetch;
   const fetchImpl = signal ? (url: string, init: any = {}) => baseFetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, signal]) : signal }) : baseFetch;
-  const robotsCache = new Map<string, string[]>();
+  const robotsCache = new Map<string, Promise<any>>();
   const hostAllowed = (url: string) => !hosts?.length || hosts.some((h) => hostOf(url) === h.toLowerCase().replace(/^www\./, "") || hostOf(url).endsWith(`.${h.toLowerCase()}`));
   async function guard(url: string): Promise<string> {
     const u = normaliseUrl(url);
@@ -215,25 +291,49 @@ export function webClient({ fetchImpl: baseFetch = fetch, signal, resolve = defa
     if (!addrs.length || addrs.some(isPrivateAddress)) throw new WebError("blocked_host", "Private and internal addresses are never fetched");
     return u;
   }
-  async function disallowed(u: string): Promise<boolean> {
-    const origin = new URL(u).origin;
-    if (!robotsCache.has(origin)) {
-      let rules: string[] = [];
-      try {
-        const r = await fetchImpl(`${origin}/robots.txt`, { headers: { "user-agent": USER_AGENT }, signal: AbortSignal.timeout(8000), redirect: "manual" });
-        if (r.ok) {
-          let applies = false;
-          for (const line of String(await r.text()).split(/\r?\n/)) {
-            const [k, ...rest] = line.split("#")[0].split(":"); const key = k.trim().toLowerCase(), v = rest.join(":").trim();
-            if (key === "user-agent") applies = v === "*" || /jarvossbot/i.test(v);
-            else if (key === "disallow" && applies && v) rules.push(v);
-          }
-        }
-      } catch { rules = []; }
-      robotsCache.set(origin, rules);
+  /** robots.txt for this address, by the standard rules (grouped agents, Allow, wildcards). A missing file (4xx) allows; a server or network failure does not. */
+  async function disallowed(u: string) {
+    const target = new URL(u);
+    let pending = robotsCache.get(target.origin);
+    if (!pending) {
+      pending = loadRobots(target.origin);
+      robotsCache.set(target.origin, pending);
+      pending.catch(() => robotsCache.delete(target.origin));              // a failure is not remembered
     }
-    const path = new URL(u).pathname;
-    return robotsCache.get(origin)!.some((p) => path.startsWith(p));
+    const rules = await pending;
+    return rules ? rules.isAllowed(target.href, ROBOTS_AGENT) === false : false;
+  }
+  async function loadRobots(origin: string) {
+    const unreachable = () => new WebError("unavailable", "Could not check the site’s robots.txt");
+    let at = `${origin}/robots.txt`;
+    for (let hop = 0; hop < 5; hop++) {
+      const r = await providerFetch(fetchImpl, at, { headers: { "user-agent": USER_AGENT }, redirect: "manual" }, 8000, (kind) => new WebError(kind, "Could not check the site’s robots.txt"));
+      const location = r.status >= 300 && r.status < 400 ? r.headers?.get("location") : null;
+      if (location) { at = new URL(location, at).toString(); await publicOnly(at); continue; }
+      if (r.ok) return robotsParser(`${origin}/robots.txt`, String(await r.text()));
+      if (r.status >= 500 || r.status === 429) throw unreachable();
+      return null;
+    }
+    return null;
+  }
+  /** robots.txt may redirect to another host (a CDN): that hop is held to the public-address rule, not the workflow's site list. */
+  async function publicOnly(url: string) {
+    const host = new URL(url).hostname;
+    const addrs = net.isIP(host) ? [host] : await resolve(host);
+    if (!/^https?:/.test(url) || !addrs.length || addrs.some(isPrivateAddress)) throw new WebError("blocked_host", "Private and internal addresses are never fetched");
+  }
+  /** A browser shows a refusal as an ordinary page: the status is what says no. */
+  function refuseStatus(status: number, host: string) {
+    if (![401, 403, 429, 451, 503].includes(status)) return;
+    if ([403, 429, 503].includes(status)) gate.pushedBack(host);
+    const error = new WebError(status === 429 || status === 503 ? "transient" : "bot_wall", `The site answered ${status}`);
+    error.refused = true;
+    throw error;
+  }
+  /** Asked before every new page address a browser is sent to. */
+  async function allow(next: string) {
+    await guard(next);
+    if (await disallowed(next)) throw new WebError("robots", "The site's robots.txt does not allow this page to be fetched");
   }
   /** Fetches one page. Redirects are followed manually (max 4) and each hop is re-checked, so a redirect cannot reach an internal address. */
   async function fetchPage(url: string, { maxChars = MAX_TEXT_CHARS, strictRobots = false }: { maxChars?: number; strictRobots?: boolean } = {}) {
@@ -280,7 +380,8 @@ export function webClient({ fetchImpl: baseFetch = fetch, signal, resolve = defa
     if (await disallowed(u)) throw new WebError("robots", "The site's robots.txt does not allow this page to be fetched");
     if (!renderer) throw new WebError("unavailable", "JavaScript rendering is not available on this server");
     await gate.enter(new URL(u).hostname);
-    const r = await gate.render(() => renderer.render(u, { screenshot: opts.screenshot }));
+    const r = await gate.render(() => renderer.render(u, { screenshot: opts.screenshot, allow }));
+    refuseStatus(r.status, new URL(u).hostname);
     const page = parseHtml(r.html, u, opts.maxChars ?? MAX_TEXT_CHARS);
     const text = (r.text || page.text).replace(/\s+/g, " ").trim().slice(0, opts.maxChars ?? MAX_TEXT_CHARS);
     return { url: u, status: r.status, html: r.html, title: page.title, text, links: page.links, needs_render: false, truncated: false, hash: contentHash(text), screenshot: r.screenshot };
@@ -350,8 +451,9 @@ export function webClient({ fetchImpl: baseFetch = fetch, signal, resolve = defa
   }
 
   async function searxngSearch(target: URL, requested: () => void): Promise<Hit[]> {
+    const transport = searxngPrivate ? (url: string, init: any = {}) => operatorFetch(url, signal ? { ...init, signal: AbortSignal.any([init.signal, signal].filter(Boolean)) } : init) : fetchImpl;
     requested();
-    const res = await providerFetch(fetchImpl, target.href, { redirect: "manual", headers: { accept: "application/json", "user-agent": USER_AGENT } },
+    const res = await providerFetch(transport, target.href, { redirect: "manual", headers: { accept: "application/json", "user-agent": USER_AGENT } },
       10000, (kind) => new WebError(kind, "Could not reach SearXNG"));
     if ([401, 403, 429, 503].includes(res.status)) {
       gate.pushedBack(target.hostname, res.headers.get("retry-after"));
@@ -443,7 +545,74 @@ export function webClient({ fetchImpl: baseFetch = fetch, signal, resolve = defa
     if (emptyAnswer && !attempts.some((a) => a.outcome === "irrelevant")) return { provider: emptyAnswer.provider, url: emptyAnswer.url, results: [] as Hit[], count: 0, attempts, no_results: true };
     throw Object.assign(new WebError("unavailable", `Search unavailable (${attempts.map((a) => `${a.provider}: ${a.outcome}`).join(", ") || "no configured provider"})`), { searchAttempts: attempts, permanent: true });
   }
-  return { fetchPage, fetchData, render, search, guard };
+  type Read = Awaited<ReturnType<typeof fetchPage>> & Extracted & { method: Method; retrieved_at: string };
+  const stamp = () => new Date(state.now()).toISOString();
+
+  async function renderWith(tool: Renderer, method: Method, u: string): Promise<Read> {
+    await allow(u);
+    await gate.enter(new URL(u).hostname);
+    const r = await state.timed(method, () => gate.render(() => tool.render(u, { allow })));
+    refuseStatus(r.status, new URL(u).hostname);
+    const page = parseHtml(r.html, u);
+    const text = (r.text || page.text).replace(/\s+/g, " ").trim().slice(0, MAX_TEXT_CHARS);
+    if (looksBlocked(text)) { gate.pushedBack(new URL(u).hostname); throw new WebError("bot_wall", "The site showed a verification page; Jarvoss does not bypass these"); }
+    return { url: u, status: r.status, html: r.html, ...page, text, needs_render: false, hash: contentHash(text), method, retrieved_at: stamp(), ...extractContent(r.html, u) };
+  }
+
+  /** The browsers in order of cost. Lightpanda is skipped when the workflow limits sites, because it follows redirects without asking about each one. */
+  const browsers = (): [Renderer, Method][] => [
+    ...(lightRenderer && !hosts?.length ? [[lightRenderer, "lightpanda"] as [Renderer, Method]] : []),
+    ...(renderer ? [[renderer, "chromium"] as [Renderer, Method]] : []),
+  ];
+
+  /** The first browser that gets more than plain HTTP did. A refusal (robots.txt, a verification page, a disallowed address) is final: no other method is tried against it. */
+  async function browse(u: string, staticText: string): Promise<Read | null> {
+    const host = new URL(u).hostname;
+    const tools = browsers();
+    // A site where Lightpanda keeps adding nothing goes to Chromium first. Every browser stays available as the fallback.
+    if (tools.length > 1 && state.prefersChromium(host)) tools.reverse();
+    for (const [tool, method] of tools) {
+      try {
+        const got = await renderWith(tool, method, u);
+        if (got.text.length > staticText.length) { state.learn(host, method); return got; }
+      } catch (e: any) { if (e instanceof WebError && (e.refused || ["robots", "bot_wall", "blocked_host", "invalid_url"].includes(e.kind))) throw e; }
+    }
+    return null;
+  }
+
+  /** Always HTTP first, whatever was learned about the site: its current answer, a refusal included, decides whether any browser starts. */
+  async function acquire(url: string, mayRender: boolean, strictRobots: boolean): Promise<Read> {
+    const http = () => state.timed("http", () => fetchPage(url, { strictRobots }));
+    // One retry, only for a request that never got an answer. A site that answered "slow down" is left alone.
+    const page = await http().catch((e) => { if (e?.kind === "transient" && /^Network error/.test(e.message)) return http(); throw e; });
+    if (mayRender && page.needs_render) {
+      const got = await browse(page.url, page.text);
+      if (got) return got;
+    } else state.learn(new URL(page.url).hostname, "http");
+    return { ...page, method: "http", retrieved_at: stamp(), ...extractContent(page.html, page.url) };
+  }
+
+  /** The one entry point for reading a page: cache, then HTTP, then a browser only when the page is an empty shell without its scripts.
+   *  Concurrent requests for the same page share one fetch. `fresh` skips the cache; `render: false` keeps to HTTP. */
+  async function read(url: string, { maxChars = MAX_TEXT_CHARS, render: wantsRender = true, fresh = false, strictRobots = false }: { maxChars?: number; render?: boolean; fresh?: boolean; strictRobots?: boolean } = {}) {
+    const u = await guard(url);
+    const mayRender = wantsRender && browsers().length > 0;
+    const key = JSON.stringify([u, mayRender, strictRobots]);
+    const shape = (got: Read, cached: boolean) => ({ ...got, text: got.text.slice(0, maxChars), content: got.content.slice(0, maxChars), truncated: got.truncated || got.text.length > maxChars, cached });
+    const hit = fresh ? null : state.get(key);
+    if (hit && hostAllowed(hit.url)) return shape(hit, true);
+    // A client with its own cancel signal never shares a flight: one caller's timeout must not fail another's read.
+    const flight = JSON.stringify([key, hosts ?? []]);
+    let pending: Promise<Read> | undefined = signal ? undefined : state.inflight.get(flight);
+    if (pending) state.shared++;
+    else {
+      pending = acquire(url, mayRender, strictRobots).then((got) => { if (!got.needs_render) state.put(key, got); return got; });
+      if (!signal) { state.inflight.set(flight, pending); pending.finally(() => state.inflight.delete(flight)).catch(() => undefined); }
+    }
+    return shape(await pending, false);
+  }
+
+  return { fetchPage, fetchData, render, read, search, guard };
 }
 export type WebClient = ReturnType<typeof webClient>;
 

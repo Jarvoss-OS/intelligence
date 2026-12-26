@@ -20,3 +20,14 @@ npm test
 ```
 
 Playwright is an optional peer dependency, used only for pages that need a browser.
+
+## Reading a page
+
+`webClient().read(url)` is the one entry point: cache, then HTTP, then a browser only when the page is an empty shell without its scripts (Lightpanda first if
+`lightRenderer` is set, then Chromium). It returns `text`, `content` (without menus and adverts), `links`, `tables`, `metadata`, `structured_data`, `method`,
+`retrieved_at` and `cached`. Concurrent reads of one page share one fetch. A refusal (robots.txt, a verification page, a private address) is never retried another way.
+HTTP is always tried first. With the runtime's own `fetch`, each connection is made to an address that was checked at that moment.
+The cache (5 minutes), what each site needs and the counts per method (`createScrapeState().stats()`) are held in memory, per process.
+
+Lightpanda (`lightpandaRenderer({ binary })`, AGPL-3.0, installed by the operator, not bundled) is not used for clients limited to a site list, because it follows
+redirects without asking about each one. Set `JARVOSS_LIGHTPANDA_PATH` to run its test.

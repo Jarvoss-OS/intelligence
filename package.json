@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./lightpanda": {
+      "types": "./dist/lightpanda.d.ts",
+      "default": "./dist/lightpanda.js"
+    },
     "./web": {
       "types": "./dist/web.d.ts",
       "default": "./dist/web.js"
