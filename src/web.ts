@@ -232,17 +232,21 @@ const defaultGate = createFetchGate();
 export type Method = "http" | "lightpanda" | "chromium";
 /** What one server process shares between all its clients: cached pages, reads in flight, which sites need a browser, and counts for each method.
  *  Only public pages fetched without credentials are held. Everything is in memory and starts empty after a restart. */
-export function createScrapeState({ ttlMs = process.env.NODE_ENV === "test" ? 0 : 5 * 60000, maxEntries = 200, now = () => Date.now() } = {}) {
-  const cache = new Map<string, { at: number; value: any }>(), sites = new Map<string, { shells: number; reads: number }>();
+export function createScrapeState({ ttlMs = process.env.NODE_ENV === "test" ? 0 : 5 * 60000, maxEntries = 200, maxCachedChars = 30_000_000, now = () => Date.now() } = {}) {
+  const cache = new Map<string, { at: number; value: any; size: number }>(), sites = new Map<string, { shells: number; reads: number }>();
   const methods: Record<string, { ok: number; failed: number; total_ms: number }> = {};
-  let hits = 0;
+  let hits = 0, held = 0;
+  const drop = (key: string) => { held -= cache.get(key)?.size ?? 0; cache.delete(key); };
   const state = {
     now, shared: 0, inflight: new Map<string, Promise<any>>(),
     get(key: string) { const e = cache.get(key); if (!e || now() - e.at >= ttlMs) return null; hits++; return e.value; },
     put(key: string, value: any) {
       if (ttlMs <= 0) return;
-      cache.delete(key); cache.set(key, { at: now(), value });
-      while (cache.size > maxEntries) cache.delete(cache.keys().next().value!);
+      const size = JSON.stringify(value).length;                          // pages can be megabytes each: the whole cache is bounded by size, not only by count
+      drop(key);
+      if (size > maxCachedChars) return;
+      cache.set(key, { at: now(), value, size }); held += size;
+      while (cache.size > maxEntries || held > maxCachedChars) drop(cache.keys().next().value!);
     },
     /** True after two empty shells in a row from a site; every tenth read tries plain HTTP again in case the site changed. */
     needsBrowser(host: string) { const s = sites.get(host); return Boolean(s && s.shells >= 2 && ++s.reads % 10 !== 0); },

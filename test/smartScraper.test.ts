@@ -58,6 +58,11 @@ describe("read", () => {
     expect(s.seen.filter((u) => u.endsWith("/x"))).toHaveLength(1);
     expect(state.stats().shared_reads).toBe(3);
   });
+  test("the cache is bounded by size, dropping the oldest page first", () => {
+    const state = createScrapeState({ ttlMs: 1000, maxCachedChars: 250 });
+    state.put("a", "x".repeat(100)); state.put("b", "y".repeat(100)); state.put("c", "z".repeat(100)); state.put("huge", "h".repeat(500));
+    expect([state.get("a"), state.get("huge"), state.get("b")?.[0], state.get("c")?.[0]]).toEqual([null, null, "y", "z"]);
+  });
   test("a cached page is not handed to a client whose site list excludes it", async () => {
     const state = createScrapeState({ ttlMs: 10000 }), s = site(noRobots(article));
     await webClient({ fetchImpl: s.fetchImpl, resolve, gate, state }).read("https://a.test/x");
