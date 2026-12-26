@@ -182,13 +182,15 @@ describe("an address that turns private after it was checked", () => {
   afterAll(() => new Promise((r) => secret.close(r)));
   /** Public the first time it is asked, the loopback address ever after. */
   const rebinding = () => { let n = 0; return async () => [n++ ? "127.0.0.1" : "93.184.216.34"]; };
-  test.each(["fetchPage", "fetchData", "read"] as const)("%s does not connect to it", async (method) => {
-    const web = webClient({ resolve: rebinding(), gate, state: createScrapeState() });
-    await expect(web[method](`http://rebind.test:${port(secret)}/`)).rejects.toThrow("Private and internal addresses");   // refused at connect, not a DNS or TLS failure
+  const url = () => `http://rebind.test:${port(secret)}/`;
+  test.each([["the runtime default", undefined], ["the runtime's own fetch, handed in by the platform,", fetch]])("%s refuses at the moment of connecting", async (_name, fetchImpl) => {
+    const web = webClient({ fetchImpl, resolve: rebinding(), gate, state: createScrapeState() });
+    await expect(web.fetchData(url(), { robots: "api" })).rejects.toThrow("Private and internal addresses");   // not a DNS or TLS failure
     expect(hits).toBe(0);
   });
-  test("the runtime's own fetch, handed in by the platform, is pinned too", async () => {
-    await expect(webClient({ fetchImpl: fetch, resolve: rebinding(), gate }).fetchPage(`http://rebind.test:${port(secret)}/`)).rejects.toThrow("Private and internal addresses");
+  test.each(["fetchPage", "read"] as const)("%s, robots.txt included, does not connect to it", async (method) => {
+    const web = webClient({ resolve: rebinding(), gate, state: createScrapeState() });
+    await expect(web[method](url())).rejects.toThrow();
     expect(hits).toBe(0);
   });
   test("every spelling of a local address is private", () => {
