@@ -148,8 +148,9 @@ export function playwrightRenderer({ env = process.env, blockPrivate = true, res
       // A rendered page runs script that can ask for any address, so all of its traffic goes through a proxy that checks where each name really resolves.
       const egress = blockPrivate ? await egressProxy({ resolve, blocked: isBlocked }) : null;
       const browser = await pw.chromium.launch({ headless: true, ...(env.JARVOSS_CHROMIUM_PATH ? { executablePath: env.JARVOSS_CHROMIUM_PATH } : {}),
-        ...(egress ? { proxy: { server: egress.url, bypass: "<-loopback>" }, args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] } : {}),
-        ...(search ? { args: ["--disable-dev-shm-usage", "--disable-gpu", "--js-flags=--max-old-space-size=256"] } : {}) })
+        ...(egress ? { proxy: { server: egress.url, bypass: "<-loopback>" } } : {}),
+        // One list: a second `args` key would silently replace the network restriction.
+        args: [...(egress ? ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"] : []), ...(search ? ["--disable-dev-shm-usage", "--disable-gpu", "--js-flags=--max-old-space-size=256"] : [])] })
         .catch(async (error: unknown) => { await egress?.close(); throw error; });
       const limit = search ? setTimeout(() => { browser.close().catch(() => undefined); }, Number(env.JARVOSS_BROWSER_SEARCH_TIMEOUT_MS) || 40000) : null;   // a browser that overruns is closed, never left running
       try {

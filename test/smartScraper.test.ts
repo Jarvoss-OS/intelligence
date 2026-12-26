@@ -168,6 +168,16 @@ const chromium = ["/opt/pw-browsers/chromium", process.env.JARVOSS_CHROMIUM_PATH
     expect(n).toBeGreaterThan(1);
     expect(hits).toEqual([]);
   }, 60000);
+  test.each([["page", false], ["search", true]])("the %s browser keeps every network restriction it is launched with", async (_mode, search) => {
+    const launch = jest.spyOn(require("playwright").chromium, "launch");
+    try {
+      await renderer().render(`http://public.test:${port(pub)}/dir/final`, { search });
+      const options = launch.mock.calls[0][0] as any;
+      expect(options.proxy).toMatchObject({ bypass: "<-loopback>" });
+      expect(options.args).toContain("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+      if (search) expect(options.args).toContain("--disable-gpu");          // the search browser's memory limits are kept too
+    } finally { launch.mockRestore(); }
+  }, 60000);
   test("a page redirect is followed and every address is asked about first", async () => {
     const asked: string[] = [];
     const got = await renderer().render(`http://public.test:${port(pub)}/hop`, { allow: async (u) => { asked.push(new URL(u).pathname); } });
