@@ -4,11 +4,11 @@ import http from "node:http";
 import net from "node:net";
 
 export async function egressProxy({ resolve, blocked }: { resolve: (host: string) => Promise<string[]>; blocked: (ip: string) => boolean }) {
-  const sockets = new Set<net.Socket>();
+  const sockets = new Set<net.Socket>(), denied = new Set<string>();
   const address = async (host: string) => {
     const name = host.replace(/^\[|\]$/g, "");
     const all = net.isIP(name) ? [name] : await resolve(name);
-    if (!all.length || all.some(blocked)) throw new Error("blocked");
+    if (!all.length || all.some(blocked)) { denied.add(name.toLowerCase()); throw new Error("blocked"); }
     return all[0];
   };
   const server = http.createServer(async (req, res) => {
@@ -36,6 +36,8 @@ export async function egressProxy({ resolve, blocked }: { resolve: (host: string
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   return {
+    /** True once a connection to this host was refused. */
+    refused: (host: string) => denied.has(host.replace(/^\[|\]$/g, "").toLowerCase()),
     url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
     close: () => new Promise<void>((r) => { sockets.forEach((s) => s.destroy()); server.close(() => r()); }),
   };

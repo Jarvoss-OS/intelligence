@@ -2,7 +2,8 @@ import fs from "node:fs";
 import http from "node:http";
 import { extractContent } from "../src/extract";
 import { lightpandaRenderer } from "../src/lightpanda";
-import { createFetchGate, createScrapeState, playwrightRenderer, webClient } from "../src/web";
+import { publicFetch } from "../src/publicFetch";
+import { createFetchGate, createScrapeState, isPrivateAddress, playwrightRenderer, webClient, WebError } from "../src/web";
 
 const resolve = async () => ["93.184.216.34"];
 const gate = createFetchGate({ minIntervalMs: 0, cooldownMs: 0 });
@@ -77,12 +78,33 @@ describe("read", () => {
     expect((await make(shellHtml).read("https://a.test/")).method).toBe("chromium");
     expect(calls).toEqual(["lightpanda", "chromium"]);
   });
-  test("a site that needed a browser twice is sent straight to it", async () => {
-    const calls: string[] = [], s = site(noRobots(shellHtml));
+  test.each([403, 429])("a site learned to need a browser that now answers %i starts no browser", async (status) => {
+    let refusing = false; const calls: string[] = [];
+    const s = site((u) => (u.endsWith("/robots.txt") ? res(404) : refusing ? res(status) : res(200, shellHtml)));
     const web = webClient({ fetchImpl: s.fetchImpl, resolve, gate, state: createScrapeState(), renderer: fake(rendered, calls, "chromium") });
     for (const p of ["1", "2", "3"]) await web.read(`https://a.test/${p}`);
-    expect(s.seen.filter((u) => !u.endsWith("robots.txt"))).toHaveLength(2);
-    expect(calls).toHaveLength(3);
+    expect(s.seen.filter((u) => !u.endsWith("robots.txt"))).toHaveLength(3);      // HTTP first every time
+    calls.length = 0; refusing = true;
+    await expect(web.read("https://a.test/4")).rejects.toMatchObject({ message: expect.stringContaining(String(status)) });
+    expect(calls).toEqual([]);
+  });
+  test("a site where only Chromium works goes to it first, after HTTP", async () => {
+    const calls: string[] = [], s = site(noRobots(shellHtml));
+    const web = webClient({ fetchImpl: s.fetchImpl, resolve, gate, state: createScrapeState(), lightRenderer: fake(shellHtml, calls, "lightpanda"), renderer: fake(rendered, calls, "chromium") });
+    for (const p of ["1", "2"]) await web.read(`https://a.test/${p}`);
+    calls.length = 0; await web.read("https://a.test/3");
+    expect(calls).toEqual(["chromium"]);
+  });
+  const refusals: [string, () => Promise<any>][] = [
+    ["a robots refusal", async () => { throw new WebError("robots", "no"); }],
+    ["a verification page", async () => ({ html: page("Please verify you are human"), text: "", status: 200 })],
+    ...[401, 403, 429, 451, 503].map((status): [string, () => Promise<any>] => [`HTTP ${status}`, async () => ({ html: page("Denied ".repeat(50)), text: "", status })]),
+  ];
+  test.each(refusals)("%s in the light browser ends the read without starting Chromium", async (_name, render) => {
+    const calls: string[] = [], s = site(noRobots(shellHtml));
+    const web = webClient({ fetchImpl: s.fetchImpl, resolve, gate, state: createScrapeState(), lightRenderer: { render }, renderer: fake(rendered, calls, "chromium") });
+    await expect(web.read("https://a.test/")).rejects.toThrow();
+    expect(calls).toEqual([]);
   });
   test("a refusal is never retried in a browser", async () => {
     const calls: string[] = [], s = site((u) => (u.endsWith("/robots.txt") ? res(404) : res(403)));
@@ -125,6 +147,7 @@ const chromium = ["/opt/pw-browsers/chromium", process.env.JARVOSS_CHROMIUM_PATH
       r.setHeader("content-type", "text/html");
       if (q.url === "/to-inner") { r.writeHead(302, { location: `${inner}/redirected` }); return r.end(); }
       if (q.url === "/img") { r.writeHead(302, { location: `${inner}/subredirect` }); return r.end(); }
+      if (q.url!.startsWith("/to-flip")) { r.writeHead(302, { location: `http://flip.test:${q.url!.split("=")[1]}/flipped` }); return r.end(); }
       if (q.url === "/hop") { r.writeHead(302, { location: "/dir/final" }); return r.end(); }
       if (q.url === "/dir/final") return r.end("<html><body>Arrived</body></html>");
       r.end(`<html><body><div id="o">waiting</div><img src="/img"><script>fetch("${inner}/script").then(x=>x.text()).then(t=>o.textContent=t).catch(()=>o.textContent="refused")</script></body></html>`);
@@ -138,6 +161,13 @@ const chromium = ["/opt/pw-browsers/chromium", process.env.JARVOSS_CHROMIUM_PATH
     await r.render(`http://public.test:${port(pub)}/to-inner`, {}).then((got) => expect(got.text).not.toContain("SECRET"), () => undefined);
     expect(hits).toEqual([]);
   }, 60000);
+  test("a name that turns private between two connections is refused on the second, redirect included", async () => {
+    let n = 0;
+    const r = playwrightRenderer({ env: { JARVOSS_CHROMIUM_PATH: chromium }, resolve: async () => [n++ ? "127.0.0.2" : "127.0.0.1"], isBlocked: (ip) => ip !== "127.0.0.1" });
+    await r.render(`http://flip.test:${port(pub)}/to-flip?port=${port(secret)}`, {}).then((got) => expect(got.text).not.toContain("SECRET"), () => undefined);
+    expect(n).toBeGreaterThan(1);
+    expect(hits).toEqual([]);
+  }, 60000);
   test("a page redirect is followed and every address is asked about first", async () => {
     const asked: string[] = [];
     const got = await renderer().render(`http://public.test:${port(pub)}/hop`, { allow: async (u) => { asked.push(new URL(u).pathname); } });
@@ -146,22 +176,75 @@ const chromium = ["/opt/pw-browsers/chromium", process.env.JARVOSS_CHROMIUM_PATH
   }, 60000);
 });
 
+describe("an address that turns private after it was checked", () => {
+  let secret: http.Server, hits = 0;
+  beforeAll(async () => { secret = await listen("127.0.0.1", (_q, r) => { r.end("SECRET"); }); secret.on("connection", () => hits++); });   // any connection at all, before TLS
+  afterAll(() => new Promise((r) => secret.close(r)));
+  /** Public the first time it is asked, the loopback address ever after. */
+  const rebinding = () => { let n = 0; return async () => [n++ ? "127.0.0.1" : "93.184.216.34"]; };
+  test.each(["fetchPage", "fetchData", "read"] as const)("%s does not connect to it", async (method) => {
+    const web = webClient({ resolve: rebinding(), gate, state: createScrapeState() });
+    await expect(web[method](`http://rebind.test:${port(secret)}/`)).rejects.toThrow("Private and internal addresses");   // refused at connect, not a DNS or TLS failure
+    expect(hits).toBe(0);
+  });
+  test("the runtime's own fetch, handed in by the platform, is pinned too", async () => {
+    await expect(webClient({ fetchImpl: fetch, resolve: rebinding(), gate }).fetchPage(`http://rebind.test:${port(secret)}/`)).rejects.toThrow("Private and internal addresses");
+    expect(hits).toBe(0);
+  });
+  test("every spelling of a local address is private", () => {
+    for (const ip of ["127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "::ffff:7f00:1", "::ffff:127.0.0.1", "fe90::1", "fd00::1"]) expect([ip, isPrivateAddress(ip)]).toEqual([ip, true]);
+    for (const ip of ["93.184.216.34", "2606:4700::1111", "::ffff:5db8:d822", "example.com"]) expect([ip, isPrivateAddress(ip)]).toEqual([ip, false]);
+  });
+});
+
+test("the pinned fetch reads status, headers and compressed bodies, and does not follow redirects", async () => {
+  const server = await listen("127.0.0.1", (q, r) => {
+    if (q.url === "/moved") { r.writeHead(302, { location: "/z" }); return r.end(); }
+    r.writeHead(200, { "content-encoding": "gzip", "content-type": "text/html" }); r.end(require("node:zlib").gzipSync("hello"));
+  });
+  const get = publicFetch({ resolve: async () => ["127.0.0.1"], blocked: () => false });
+  const ok = await get(`http://x.test:${port(server)}/`);
+  expect([ok.status, ok.headers.get("content-type"), await ok.text()]).toEqual([200, "text/html", "hello"]);
+  const moved = await get(`http://x.test:${port(server)}/moved`);
+  expect([moved.status, moved.headers.get("location")]).toEqual([302, "/z"]);
+  await new Promise((r) => server.close(r));
+});
+
 const binary = process.env.JARVOSS_LIGHTPANDA_PATH;
 (binary && fs.existsSync(binary) ? describe : describe.skip)("Lightpanda", () => {
-  let server: http.Server;
+  let server: http.Server, inside = "";
   beforeAll(async () => {
     server = await listen("127.0.0.1", (q, r) => {
       r.setHeader("content-type", "text/html");
       if (q.url === "/robots.txt") return r.end("User-agent: *\nDisallow: /no");
       if (q.url === "/api") return r.end("Filled in by script");
+      if (q.url!.startsWith("/status/")) { r.statusCode = Number(q.url!.slice(8)); return r.end("<p>denied</p>"); }
+      if (q.url === "/attack") return r.end(inside);
+      if (q.url!.startsWith("/to?u=")) { r.writeHead(302, { location: q.url!.slice(6) }); return r.end(); }
       r.end(`<html><body><div id="root"></div><script>setTimeout(()=>fetch('/api').then(x=>x.text()).then(t=>root.textContent=t),200)</script></body></html>`);
     });
   });
   afterAll(() => new Promise((r) => server.close(r)));
-  test("runs the page's scripts, obeys robots.txt and refuses private addresses", async () => {
+  test("runs the page's scripts and reports robots.txt as a refusal", async () => {
     const open = lightpandaRenderer({ binary: binary!, blockPrivate: false });
     expect((await open.render(`http://127.0.0.1:${port(server)}/`)).html).toContain('<div id="root">Filled in by script</div>');
-    await expect(open.render(`http://127.0.0.1:${port(server)}/no`)).rejects.toThrow();                 // robots.txt
-    await expect(lightpandaRenderer({ binary: binary! }).render(`http://127.0.0.1:${port(server)}/`)).rejects.toThrow();
+    await expect(open.render(`http://127.0.0.1:${port(server)}/no`)).rejects.toMatchObject({ kind: "robots" });
+  }, 60000);
+  test("reports the site's real status", async () => {
+    const open = lightpandaRenderer({ binary: binary!, blockPrivate: false });
+    for (const status of [403, 429]) expect((await open.render(`http://127.0.0.1:${port(server)}/status/${status}`)).status).toBe(status);
+  }, 60000);
+  test("nothing on a page reaches a name that resolves inside: redirects, scripts or sockets", async () => {
+    let hits = 0;
+    const secret = await listen("127.0.0.2", (_q, r) => { hits++; r.setHeader("access-control-allow-origin", "*"); r.end("SECRET"); });
+    secret.on("upgrade", (_q, socket) => { hits++; socket.destroy(); });
+    const inner = `127.0.0.2:${port(secret)}`;
+    inside = `<script>fetch("http://inner.test:${port(secret)}/a").catch(()=>{});fetch("http://${inner}/b").catch(()=>{});try{new WebSocket("ws://inner.test:${port(secret)}/c");new WebSocket("ws://${inner}/d")}catch(e){}</script>`;
+    const guarded = lightpandaRenderer({ binary: binary!, resolve: async (h) => [h === "inner.test" ? "127.0.0.2" : "127.0.0.1"], isBlocked: (ip) => ip !== "127.0.0.1" });
+    await guarded.render(`http://public.test:${port(server)}/attack`);
+    await guarded.render(`http://public.test:${port(server)}/to?u=http://inner.test:${port(secret)}/e`).catch(() => undefined);
+    await expect(lightpandaRenderer({ binary: binary! }).render(`http://127.0.0.1:${port(server)}/`)).rejects.toMatchObject({ kind: "blocked_host" });
+    expect(hits).toBe(0);
+    await new Promise((r) => secret.close(r));
   }, 60000);
 });
