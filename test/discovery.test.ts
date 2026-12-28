@@ -284,6 +284,16 @@ describe("caching and learning between executions", () => {
     const later = await discover({ ...base, now: new Date(NOW.getTime() + 7 * 3600000), store, fetch: down, fresh: true });
     expect(later.methods.find((m) => m.method === "hackernews").status).toBe("failed");
   });
+  test("a source that keeps returning nothing on topic is left alone for that search only, for a day", async () => {
+    const store = mem();
+    const f = stub({ "https://hn.algolia.com": { hits: [HN.hits[1]] }, "https://api.stackexchange.com": SE, "https://api.github.com": { items: [] } });
+    const hn = async (extra = {}) => (await discover({ ...base, store, fetch: f, fresh: true, ...extra })).methods.find((m) => m.method === "hackernews");
+    for (let n = 0; n < 3; n++) expect((await hn({ sources: ["hackernews"] })).status).toBe("irrelevant");
+    expect(await hn()).toMatchObject({ status: "skipped", error: expect.stringMatching(/nothing on topic/) });
+    expect((await hn({ sources: ["hackernews"] })).status).toBe("irrelevant");                              // a source the request names is still used
+    expect((await hn({ objective: "find people struggling with kubernetes ingress timeouts" })).status).toBe("irrelevant"); // another search starts clean
+    expect((await hn({ now: new Date(NOW.getTime() + 25 * 3600000) })).status).toBe("irrelevant");
+  });
   test("what a method has yielded orders the next run, and lead outcomes order methods and results", async () => {
     const store = mem();
     await discover({ ...base, sources: ["stackexchange"], store, fetch: stub({ "https://api.stackexchange.com": SE }) });

@@ -234,10 +234,12 @@ export const METHOD_IDS = METHODS.map((m) => m.id) as MethodId[];
 
 export type Store = { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> };
 export type Outcomes = Record<string, { good: number; bad: number }>;
-type MethodStat = { runs: number; fetched: number; kept: number; failures: number; streak: number; last_failure: string | null };
+type MethodStat = { runs: number; fetched: number; kept: number; failures: number; streak: number; last_failure: string | null;
+  /** Runs in a row, per search, that came back with results and none of them on topic. */
+  misses?: Record<string, { n: number; at: string }> };
 export type Learning = { methods: Partial<Record<MethodId, MethodStat>> };
 type CacheEntry = { at: string; fetched: number; hits: Hit[] };
-const CACHE_KEY = "discovery:cache", LEARN_KEY = "discovery:learning", MAX_CACHE = 30, CACHE_HITS = 60, BACKOFF_STREAK = 3, BACKOFF_MS = 6 * 3600000;
+const CACHE_KEY = "discovery:cache", LEARN_KEY = "discovery:learning", MAX_CACHE = 30, CACHE_HITS = 60, BACKOFF_STREAK = 3, BACKOFF_MS = 6 * 3600000, IRRELEVANT_MS = 24 * 3600000, MAX_MISSES = 20;
 const signature = (s: string) => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); };
 const hostScore = (outcomes: Outcomes, host: string) => { const o = outcomes[host]; return o ? (o.good - o.bad) / (o.good + o.bad + 3) : 0; };
 /** How much a method has been worth: the share of its runs that kept on-topic results (starting from a neutral prior), moved by what became of leads from its hosts (replied or won against lost or opted out). */
@@ -246,6 +248,14 @@ export function methodWeight(m: Method, learning: Learning, outcomes: Outcomes):
   return yieldScore + (m.hosts.length ? m.hosts.reduce((a, h) => a + hostScore(outcomes, h), 0) / m.hosts.length : 0);
 }
 const backingOff = (m: Method, learning: Learning, now: Date) => { const s = learning.methods[m.id]; return Boolean(s && s.streak >= BACKOFF_STREAK && s.last_failure && now.getTime() - new Date(s.last_failure).getTime() < BACKOFF_MS); };
+const offTopic = (m: Method, learning: Learning, search: string, now: Date) => { const x = learning.methods[m.id]?.misses?.[search]; return Boolean(x && x.n >= BACKOFF_STREAK && now.getTime() - new Date(x.at).getTime() < IRRELEVANT_MS); };
+/** The method's misses with this run counted: one more for a search that found only off-topic results, cleared by an on-topic one, unchanged by an empty answer. The newest searches are kept. */
+function missesAfter(stat: MethodStat, search: string, fetched: number, relevant: number, now: Date): MethodStat["misses"] {
+  const { [search]: previous, ...others } = stat.misses ?? {};
+  if (relevant) return others;
+  if (!fetched) return stat.misses;
+  return Object.fromEntries([[search, { n: (previous?.n ?? 0) + 1, at: now.toISOString() }] as const, ...Object.entries(others)].sort((a, b) => b[1].at.localeCompare(a[1].at)).slice(0, MAX_MISSES));
+}
 
 /** The methods worth trying for this objective, best fit first, then best learned yield. A method that cannot run is still listed, with the reason, so the answer can say what was not available. */
 export function selectMethods(objective: string, restrict: readonly string[] | undefined, cfg: Config, learning: Learning = { methods: {} }, outcomes: Outcomes = {}): { method: Method; reason: string }[] {
@@ -279,7 +289,7 @@ export type DiscoverOutput = { results: Hit[]; methods: MethodReport[]; terms: s
 export async function discover(input: DiscoverInput): Promise<DiscoverOutput> {
   const cfg = input.config ?? {}, max = Math.max(1, Math.min(input.max_results ?? 20, 50)), outcomes = input.outcomes ?? {};
   const terms = (input.query ?? "").trim() || searchTerms(input.objective);
-  const stems = queryStems(terms);
+  const stems = queryStems(terms), search = signature([...stems].sort().join(" "));
   const need = stems.length >= 3 ? 2 : 1;
   const learning: Learning = (input.store && await input.store.get(LEARN_KEY).catch(() => null)) || { methods: {} };
   if (!learning.methods) learning.methods = {};
@@ -294,6 +304,7 @@ export async function discover(input: DiscoverInput): Promise<DiscoverOutput> {
     const blocker = method.blocker(cfg);
     if (blocker) { methods.push({ method: method.id, reason, status: "skipped", fetched: 0, kept: 0, error: blocker }); blocked.push(`${method.label}: ${blocker}`); continue; }
     if (!restricted && backingOff(method, learning, input.now)) { const why = "It failed several runs in a row, so Jarvoss is leaving it alone for a few hours"; methods.push({ method: method.id, reason, status: "skipped", fetched: 0, kept: 0, error: why }); blocked.push(`${method.label}: ${why}`); continue; }
+    if (!restricted && offTopic(method, learning, search, input.now)) { const why = "It returned nothing on topic for this search several runs in a row, so Jarvoss is leaving it alone for a day"; methods.push({ method: method.id, reason, status: "skipped", fetched: 0, kept: 0, error: why }); blocked.push(`${method.label}: ${why}`); continue; }
     if (!restricted && ran >= budget) break;
     if (!restricted && ran > 0 && kept.length >= enough) break;       // enough on-topic results: do not spend more requests
     if (ran > 0 && !restricted) adapted = true;
@@ -313,7 +324,7 @@ export async function discover(input: DiscoverInput): Promise<DiscoverOutput> {
       let added = 0;
       for (const h of relevant) { const k = h.url.replace(/#.*$/, "").replace(/\/+$/, "").toLowerCase(); if (!seen.has(k)) { seen.add(k); kept.push(h); added++; } }
       methods.push({ method: method.id, reason, status: !raw.length ? "empty" : relevant.length ? "ok" : "irrelevant", fetched: raw.length, kept: added, ...(cached ? { cached: true } : {}) });
-      if (!cached) { learning.methods[method.id] = { ...stat, runs: stat.runs + 1, fetched: stat.fetched + raw.length, kept: stat.kept + added, streak: 0 }; dirty = true; }
+      if (!cached) { learning.methods[method.id] = { ...stat, runs: stat.runs + 1, fetched: stat.fetched + raw.length, kept: stat.kept + added, streak: 0, misses: missesAfter(stat, search, raw.length, relevant.length, input.now) }; dirty = true; }
     } catch (e: any) {
       if (e?.kind === "unresolved") { methods.push({ method: method.id, reason, status: "skipped", fetched: 0, kept: 0, error: e.message }); blocked.push(`${method.label}: ${e.message}`); ran--; continue; }
       const error = `${e?.kind ?? "error"}: ${String(e?.message ?? e).slice(0, 160)}`;
